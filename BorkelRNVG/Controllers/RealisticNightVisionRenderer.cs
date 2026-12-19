@@ -5,7 +5,8 @@ namespace BorkelRNVG.Controllers
 {
 [RequireComponent(typeof(Camera))]
 [DisallowMultipleComponent]
-public sealed class RealisticNightVisionRenderer : MonoBehaviour
+// The optional API for other mods is in RealisticNightVisionRenderer.ExternalApi.cs.
+public sealed partial class RealisticNightVisionRenderer : MonoBehaviour
 {
     public enum LensSeamMode
     {
@@ -367,6 +368,10 @@ public sealed class RealisticNightVisionRenderer : MonoBehaviour
         UpdateDepthTextureMode();
         if (runtimeSettings != null)
             EnsureMaterial();
+
+        // Values other mods set belong to the previous settings; they resend from LayoutChanged.
+        ClearExternalInputs();
+        RaiseLayoutChanged();
     }
 
     public void ConfigureLensEdgeDistortion(bool enabled, float strengthPixels,
@@ -455,7 +460,11 @@ public sealed class RealisticNightVisionRenderer : MonoBehaviour
         }
         ResetExposure();
         UpdateDepthTextureMode();
-        EnsureMaterial();
+        // AddComponent runs OnEnable before ConfigureRuntime has given this renderer its shader, so
+        // building the material here would only report a missing shader. RenderEffect and
+        // ConfigureRuntime build it once a goggle's settings are applied.
+        if (runtimeSettings != null)
+            EnsureMaterial();
     }
 
     private void OnValidate()
@@ -483,7 +492,8 @@ public sealed class RealisticNightVisionRenderer : MonoBehaviour
         if (targetCamera == null)
             return;
 
-        if (isActiveAndEnabled && NearPassActive)
+        // The near blur and the external objective offsets both read the scene's depth.
+        if (isActiveAndEnabled && (NearPassActive || externalObjectivesActive))
         {
             if ((targetCamera.depthTextureMode & DepthTextureMode.Depth) == 0)
             {
@@ -514,6 +524,7 @@ public sealed class RealisticNightVisionRenderer : MonoBehaviour
 
     private void OnDestroy()
     {
+        ClearExternalInputs();
         ReleaseDepthTextureMode();
         ReleaseExposureBuffers();
         DestroyMaterial();
@@ -756,6 +767,7 @@ public sealed class RealisticNightVisionRenderer : MonoBehaviour
         material.SetFloat("_NearBlurEnd", sharpDistance);
         material.SetFloat("_NearBlurStrength", nearBlurStrength);
         material.SetFloat("_ForegroundExpansion", foregroundExpansion);
+        SetExternalLensProperties();
 
         material.SetFloat("_OpticalHazeEnabled", opticalHazeEnabled ? 1f : 0f);
         material.SetFloat("_OpticalHazeCenterStrength", opticalHazeCenterStrength);

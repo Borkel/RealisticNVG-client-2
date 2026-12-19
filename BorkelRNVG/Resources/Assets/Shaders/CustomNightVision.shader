@@ -8,6 +8,22 @@ Shader "Hidden/CustomNightVision"
         [HideInInspector] [NoScaleOffset] _OpticalHazeTex ("Optical haze", 2D) = "black" {}
         [NoScaleOffset] _LensTexture ("Lens alpha texture", 2D) = "white" {}
         [NoScaleOffset] _MaskOverlay ("Final RGBA mask overlay", 2D) = "black" {}
+        // External lens inputs (RealisticNightVisionRenderer.ExternalApi.cs). Neutral by default.
+        [HideInInspector] _LensTransmission ("Lens transmission", Vector) = (1, 1, 1, 1)
+        [HideInInspector] _LensAperture ("Lens relative aperture", Vector) = (1, 1, 1, 1)
+        [HideInInspector] _LensApertureMin ("Smallest lens relative aperture", Float) = 1
+        [HideInInspector] _LensObjective0 ("Lens 0 objective offset", Vector) = (0, 0, 0, 0)
+        [HideInInspector] _LensObjective1 ("Lens 1 objective offset", Vector) = (0, 0, 0, 0)
+        [HideInInspector] _LensObjective2 ("Lens 2 objective offset", Vector) = (0, 0, 0, 0)
+        [HideInInspector] _LensObjective3 ("Lens 3 objective offset", Vector) = (0, 0, 0, 0)
+        [HideInInspector] _LensObjectiveEnabled ("Objective offsets enabled", Float) = 0
+        [HideInInspector] _LensProjection ("Camera projection scale", Vector) = (1, 1, 0, 0)
+        [HideInInspector] _LensSeeThrough ("Lens see-through transmission", Vector) = (0, 0, 0, 0)
+        [HideInInspector] _LensBrightCutoff ("Lens bright-light cutoff", Vector) = (0, 0, 0, 0)
+        [HideInInspector] _LensSeeThroughEnabled ("See-through enabled", Float) = 0
+        [HideInInspector] [NoScaleOffset] _LensInjectTex ("Lens injection", 2D) = "black" {}
+        [HideInInspector] [NoScaleOffset] _LensDisplayTex ("Lens rear display", 2D) = "black" {}
+        [HideInInspector] _LensDisplayCombiner ("Lens display combiner", Vector) = (1, 1, 1, 1)
     }
 
     CGINCLUDE
@@ -110,6 +126,42 @@ Shader "Hidden/CustomNightVision"
     float _NoiseRefreshRate;
     float _EffectTime;
 
+    // External lens inputs, set by RealisticNightVisionRenderer.ExternalApi.cs. Neutral unless
+    // another mod sets them: transmission and aperture 1 per tube, no injection.
+    float4 _LensTransmission;
+    float4 _LensAperture;
+    float _LensApertureMin;   // smallest of _LensAperture's tubes: the near-blur prepass uses it
+    sampler2D _LensInjectTex;
+    float4 _LensInjectTex_TexelSize;
+    float4 _LensInjectParams0;
+    float4 _LensInjectParams1;
+    float4 _LensInjectParams2;
+    float4 _LensInjectParams3;
+    float _LensInjectEnabled;
+    sampler2D _LensDisplayTex;
+    float4 _LensDisplayTex_TexelSize;
+    float4 _LensDisplayBrightness;
+    float4 _LensDisplayCombiner;
+    float _LensDisplayEnabled;
+
+    // Objective offsets (external API): per tube, xyz where its objective sits relative to the eye
+    // it serves, in metres of view space (x right, y up, z forward); w 1 when set.
+    float4 _LensObjective0;
+    float4 _LensObjective1;
+    float4 _LensObjective2;
+    float4 _LensObjective3;
+    float _LensObjectiveEnabled;
+    // x, y: the camera projection's scale (m00, m11); z, w: its off-centre terms (m02, m12).
+    float4 _LensProjection;
+
+    // See-through eyepieces (external API): per tube, the share of the direct view the eyepiece's
+    // combiner passes (0 = a conventional, opaque eyepiece), and the bright-light cutoff (0 = none;
+    // otherwise how far past the point where the tube can no longer turn its gain down the scene
+    // may get before the tube shuts off).
+    float4 _LensSeeThrough;
+    float4 _LensBrightCutoff;
+    float _LensSeeThroughEnabled;
+
     struct v2f
     {
         float4 position : SV_POSITION;
@@ -178,6 +230,19 @@ Shader "Hidden/CustomNightVision"
         return 1.0 - smoothstep(
             _NearBlurStart,
             max(_NearBlurEnd, _NearBlurStart + 0.001),
+            depth);
+    }
+
+    // NearCoC for a tube stopped down to a relative aperture (1 = fully open, same as NearCoC).
+    // The near edge of sharp focus moves in with the aperture diameter.
+    float NearCoCForAperture(float2 screenUV, float aperture)
+    {
+        float depth = EyeDepth(screenUV);
+        float blurStart = _NearBlurStart * aperture;
+        float blurEnd = _NearBlurEnd * aperture;
+        return 1.0 - smoothstep(
+            blurStart,
+            max(blurEnd, blurStart + 0.001),
             depth);
     }
 
@@ -355,6 +420,183 @@ Shader "Hidden/CustomNightVision"
     {
         float2 offset = LensPhysicalOffset(opticUV, definition.xy);
         return dot(offset, offset) - definition.z * definition.z;
+    }
+
+    // ---- External lens inputs (RealisticNightVisionRenderer.ExternalApi.cs) ----
+
+    float ExternalLensComponent(float4 values, float index)
+    {
+        float result = values.x;
+        if (index > 0.5)
+            result = values.y;
+        if (index > 1.5)
+            result = values.z;
+        if (index > 2.5)
+            result = values.w;
+        return result;
+    }
+
+    // Where tubes of one fusion group overlap on screen the eyes fuse them, so a per-tube value
+    // is averaged over every tube of the owner's group that covers the pixel. One tube's
+    // accessory then fades across the overlap instead of cutting off at the seam.
+    float ExternalFusedLensValue(float4 values, float2 opticUV, float ownerIndex)
+    {
+        if (all(values == 1.0))
+            return 1.0;
+
+        float ownerGroup = LensFusionGroupAt(ownerIndex);
+        float sum = ExternalLensComponent(values, ownerIndex);
+        float count = 1.0;
+
+        [unroll]
+        for (int k = 0; k < 4; k++)
+        {
+            float index = (float)k;
+            if (abs(index - ownerIndex) < 0.25 ||
+                LensDefinitionEnabledAt(index) < 0.5 ||
+                abs(LensFusionGroupAt(index) - ownerGroup) > 0.25 ||
+                LensPower(opticUV, LensDefinitionAt(index)) > 0.0)
+                continue;
+
+            sum += ExternalLensComponent(values, index);
+            count += 1.0;
+        }
+
+        return sum / count;
+    }
+
+    // As ExternalFusedLensValue, but the smallest value among this tube and the tubes fused
+    // with it instead of their average.
+    float ExternalFusedLensMin(float4 values, float2 opticUV, float ownerIndex)
+    {
+        if (all(values == 1.0))
+            return 1.0;
+
+        float ownerGroup = LensFusionGroupAt(ownerIndex);
+        float result = ExternalLensComponent(values, ownerIndex);
+
+        [unroll]
+        for (int k = 0; k < 4; k++)
+        {
+            float index = (float)k;
+            if (abs(index - ownerIndex) < 0.25 ||
+                LensDefinitionEnabledAt(index) < 0.5 ||
+                abs(LensFusionGroupAt(index) - ownerGroup) > 0.25 ||
+                LensPower(opticUV, LensDefinitionAt(index)) > 0.0)
+                continue;
+
+            result = min(result, ExternalLensComponent(values, index));
+        }
+
+        return result;
+    }
+
+    float4 ExternalInjectParamsAt(float index)
+    {
+        float4 result = _LensInjectParams0;
+        if (index > 0.5)
+            result = _LensInjectParams1;
+        if (index > 1.5)
+            result = _LensInjectParams2;
+        if (index > 2.5)
+            result = _LensInjectParams3;
+        return result;
+    }
+
+    // Injected light for one tube at this pixel: the injection texture's red channel inside a
+    // circle centred on the tube (x = fraction of the tube radius, y = edge softness in optic
+    // texture heights), scaled by z. Already in tube-input units: no spectral conversion.
+    float ExternalInjectionAt(float2 screenUV, float lensIndex)
+    {
+        float4 parameters = ExternalInjectParamsAt(lensIndex);
+        if (parameters.w < 0.5 || LensDefinitionEnabledAt(lensIndex) < 0.5)
+            return 0.0;
+
+        float4 definition = LensDefinitionAt(lensIndex);
+        float2 offset = LensPhysicalOffset(OpticTextureUV(screenUV), definition.xy);
+        float radius = definition.z * parameters.x;
+        float mask = 1.0 - smoothstep(
+            radius - max(parameters.y, 0.00001),
+            radius,
+            length(offset));
+        if (mask <= 0.0)
+            return 0.0;
+
+        float image = tex2Dlod(
+            _LensInjectTex,
+            float4(OrientedUV(screenUV, _LensInjectTex_TexelSize), 0.0, 0.0)).r;
+        return max(image, 0.0) * parameters.z * mask;
+    }
+
+    // Injection as the eye sees it: averaged over the owner's fusion group like the values above,
+    // so an injection in one tube of a fused pair shows at half strength where the tubes overlap.
+    float ExternalFusedInjection(float2 sampleUV, float2 opticUV, float ownerIndex)
+    {
+        if (_LensInjectEnabled < 0.5)
+            return 0.0;
+
+        float ownerGroup = LensFusionGroupAt(ownerIndex);
+        float sum = ExternalInjectionAt(sampleUV, ownerIndex);
+        float count = 1.0;
+
+        [unroll]
+        for (int k = 0; k < 4; k++)
+        {
+            float index = (float)k;
+            if (abs(index - ownerIndex) < 0.25 ||
+                LensDefinitionEnabledAt(index) < 0.5 ||
+                abs(LensFusionGroupAt(index) - ownerGroup) > 0.25 ||
+                LensPower(opticUV, LensDefinitionAt(index)) > 0.0)
+                continue;
+
+            sum += ExternalInjectionAt(sampleUV, index);
+            count += 1.0;
+        }
+
+        return sum / count;
+    }
+
+    // Rear-projection display, as the eye sees it through the eyepiece: rgb is the display's
+    // light (its own colour, never amplified), a is how much of the tube image passes the beam
+    // combiner. Averaged over the owner's fusion group where tubes overlap, like the values above.
+    float4 ExternalFusedDisplay(float2 sampleUV, float2 opticUV, float ownerIndex)
+    {
+        if (_LensDisplayEnabled < 0.5)
+            return float4(0.0, 0.0, 0.0, 1.0);
+
+        float ownerGroup = LensFusionGroupAt(ownerIndex);
+        float brightness = ExternalLensComponent(_LensDisplayBrightness, ownerIndex);
+        float combiner = ExternalLensComponent(_LensDisplayCombiner, ownerIndex);
+        float count = 1.0;
+
+        [unroll]
+        for (int k = 0; k < 4; k++)
+        {
+            float index = (float)k;
+            if (abs(index - ownerIndex) < 0.25 ||
+                LensDefinitionEnabledAt(index) < 0.5 ||
+                abs(LensFusionGroupAt(index) - ownerGroup) > 0.25 ||
+                LensPower(opticUV, LensDefinitionAt(index)) > 0.0)
+                continue;
+
+            brightness += ExternalLensComponent(_LensDisplayBrightness, index);
+            combiner += ExternalLensComponent(_LensDisplayCombiner, index);
+            count += 1.0;
+        }
+
+        brightness /= count;
+        combiner /= count;
+
+        float3 light = float3(0.0, 0.0, 0.0);
+        if (brightness > 0.0)
+        {
+            float4 display = tex2Dlod(
+                _LensDisplayTex,
+                float4(OrientedUV(sampleUV, _LensDisplayTex_TexelSize), 0.0, 0.0));
+            light = max(display.rgb, 0.0) * saturate(display.a) * brightness;
+        }
+
+        return float4(light, combiner);
     }
 
     float OpticDistanceToPixels(float distance)
@@ -882,7 +1124,10 @@ Shader "Hidden/CustomNightVision"
     float4 NearPremultipliedSample(float2 screenUV)
     {
         screenUV = clamp(screenUV, 0.0, 1.0);
-        float coc = NearCoC(screenUV);
+        // Stopped down by the smallest external aperture (1 when none is set: the same as
+        // NearCoC). Otherwise objects the iris brings into focus would still be gathered into the
+        // blur and spread over the composite by the foreground term.
+        float coc = NearCoCForAperture(screenUV, clamp(_LensApertureMin, 0.001, 1.0));
         float3 color = SampleSource(screenUV).rgb;
         return float4(color * coc, coc);
     }
@@ -1063,6 +1308,12 @@ Shader "Hidden/CustomNightVision"
             1.0, centerOwner, color, totalWeight);
 
         color /= max(totalWeight, 0.00001);
+
+        // External lens inputs. Injection is grey, so Luminance() keeps it unchanged.
+        float2 externalOpticUV = OpticTextureUV(i.uv);
+        color *= ExternalFusedLensValue(_LensTransmission, externalOpticUV, centerOwner);
+        color += ExternalFusedInjection(i.uv, externalOpticUV, centerOwner);
+
         color = BloomPrefilter(color) * EffectLensMask(i.uv);
         float bloomSignal = Luminance(color);
         return LensFusionChannelMask(centerOwner) * bloomSignal;
@@ -1091,6 +1342,83 @@ Shader "Hidden/CustomNightVision"
         if (index > 2.5)
             exposureEV = tex2D(_ExposureTex3, float2(0.5, 0.5)).r;
         return exposureEV;
+    }
+
+    // The scene's average luminance this tube measured this frame (FragExposureAdapt's g).
+    float ExposureAverageAt(float index)
+    {
+        float average = tex2D(_ExposureTex0, float2(0.5, 0.5)).g;
+        if (index > 0.5)
+            average = tex2D(_ExposureTex1, float2(0.5, 0.5)).g;
+        if (index > 1.5)
+            average = tex2D(_ExposureTex2, float2(0.5, 0.5)).g;
+        if (index > 2.5)
+            average = tex2D(_ExposureTex3, float2(0.5, 0.5)).g;
+        return average;
+    }
+
+    float4 LensObjectiveAt(float index)
+    {
+        float4 result = _LensObjective0;
+        if (index > 0.5)
+            result = _LensObjective1;
+        if (index > 1.5)
+            result = _LensObjective2;
+        if (index > 2.5)
+            result = _LensObjective3;
+        return result;
+    }
+
+    // Objective offset (external API). A tube shows what its objective sees, and an objective that
+    // is not in line with its eyepiece sees from somewhere else than the eye: the image in the
+    // eyepiece is the view from the objective, laid over the direction the eye looks. For each
+    // direction the eye looks through the eyepiece, this finds the surface the objective sees along
+    // that same direction (marching from the objective with the scene's depth, a few fixed-point
+    // steps) and returns where that surface is in this camera's image. Near things shift most:
+    // with the objective 4 cm below the eye, something 40 cm away moves about 0.1 rad up.
+    float2 ObjectiveParallaxUV(float2 screenUV, float ownerIndex)
+    {
+        if (_LensObjectiveEnabled < 0.5 || ownerIndex < -0.5)
+            return screenUV;
+
+        float4 objective = LensObjectiveAt(ownerIndex);
+        if (objective.w < 0.5)
+            return screenUV;
+
+        float2 scale = max(abs(_LensProjection.xy), 0.0001);
+        float2 ndc = screenUV * 2.0 - 1.0;
+        float3 ray = float3((ndc - _LensProjection.zw) / scale, 1.0);
+
+        float2 sampleUV = screenUV;
+        float depth = EyeDepth(screenUV);
+
+        [unroll]
+        for (int step = 0; step < 3; step++)
+        {
+            // Along the eye's direction from the objective, to the depth found so far.
+            float distance = max(depth - objective.z, 0.02);
+            float3 surface = objective.xyz + ray * distance;
+            float2 surfaceNdc = surface.xy * scale / max(surface.z, 0.02) + _LensProjection.zw;
+            sampleUV = saturate(surfaceNdc * 0.5 + 0.5);
+            depth = EyeDepth(sampleUV);
+        }
+
+        return sampleUV;
+    }
+
+    // Bright-light cutoff (external API), 1 tube on - 0 tube off. Image intensifiers protect the tube
+    // in bright light: the power supply turns the gain down, and past what that can handle the tube
+    // shuts off. Measured from this tube's own exposure: 1 where the scene is just bright enough that
+    // the tube is at its lowest gain, and the cutoff's value past that.
+    float BrightCutoffAt(float ownerIndex)
+    {
+        float cutoff = ExternalLensComponent(_LensBrightCutoff, ownerIndex);
+        if (cutoff <= 0.0 || _AutoExposure < 0.5)
+            return 1.0;
+
+        float lowestGainLuminance = max(_ExposureTarget, 0.0001) * exp2(-_ExposureEVMinMax.x);
+        float brightness = ExposureAverageAt(ownerIndex) / max(lowestGainLuminance, 0.0001);
+        return 1.0 - smoothstep(cutoff, cutoff * 1.5, brightness);
     }
 
     void BlendFusionTubeExposure(
@@ -1171,7 +1499,10 @@ Shader "Hidden/CustomNightVision"
         color *= 1.0 / 16.0;
 
         float weight = ExposureWeight(i.uv);
-        float luminance = Luminance(color);
+        float luminance = Luminance(color) *
+            ExternalLensComponent(_LensTransmission, _ExposureLensIndex);
+        if (_LensInjectEnabled > 0.5)
+            luminance += ExternalInjectionAt(i.uv, _ExposureLensIndex);
         float logLuminance = log2(max(luminance, 0.0001));
         return float4(
             logLuminance * weight,
@@ -1252,6 +1583,8 @@ Shader "Hidden/CustomNightVision"
 
         LensDomainData lensDomain;
         float2 warpedUV = DistortedUV(i.uv, lensDomain);
+        // An objective not in line with its eyepiece (external API) sees from its own position.
+        warpedUV = ObjectiveParallaxUV(warpedUV, lensDomain.ownerIndex);
         float3 sharpScene = SampleSource(warpedUV).rgb;
         float3 opticalScene = sharpScene;
 
@@ -1348,10 +1681,18 @@ Shader "Hidden/CustomNightVision"
 
         if (_NearBlurEnabled > 0.5)
         {
-            float centerCoC = NearCoC(warpedUV);
+            // Fused tubes: the sharper eye's image wins (binocular blur suppression), so the
+            // smallest aperture among the tubes fused here sets the focus.
+            float lensAperture = ExternalFusedLensMin(
+                _LensAperture,
+                OpticTextureUV(i.uv),
+                lensDomain.ownerIndex);
+            float centerCoC = NearCoCForAperture(warpedUV, lensAperture);
             float4 nearSample = tex2D(_NearBlurTex, warpedUV);
             float3 nearColor = nearSample.rgb /
                 max(nearSample.a, 0.0001);
+            // The prepass already weights by the stopped-down CoC, so a smaller aperture shrinks
+            // how far blurred foreground spreads.
             float blurBlend = max(
                 centerCoC,
                 nearSample.a * _ForegroundExpansion);
@@ -1370,7 +1711,18 @@ Shader "Hidden/CustomNightVision"
 
         // Keep raw scene light independent from gain, bloom and tube output.
         // It is also the sole input to the local noise-visibility mask.
-        float rawSceneLuminance = max(Luminance(opticalScene), 0.0);
+        // External lens inputs: transmission dims the scene light only; injected light is added
+        // after the spectral conversion and the near blur, so it stays sharp and counts as input.
+        float2 externalOpticUV = OpticTextureUV(i.uv);
+        float rawSceneLuminance = max(Luminance(opticalScene), 0.0) *
+            ExternalFusedLensValue(
+                _LensTransmission,
+                externalOpticUV,
+                lensDomain.ownerIndex);
+        rawSceneLuminance += ExternalFusedInjection(
+            warpedUV,
+            externalOpticUV,
+            lensDomain.ownerIndex);
         float signal = rawSceneLuminance * totalGain;
 
         if (_BloomEnabled > 0.5)
@@ -1530,7 +1882,16 @@ Shader "Hidden/CustomNightVision"
         }
         tube *= saturate(transmission);
 
-        float3 nightVision = saturate(tube * _PhosphorTint.rgb);
+        // Rear-projection display (external API): combined after the tube, so it keeps its own
+        // colour and skips gain and noise, but shares the eyepiece's distortion (warpedUV),
+        // vignette, seams and mask overlay. Neutral (a = 1, rgb = 0) when unused.
+        float4 externalDisplay = ExternalFusedDisplay(
+            warpedUV,
+            externalOpticUV,
+            lensDomain.ownerIndex);
+        float3 nightVision = saturate(
+            tube * _PhosphorTint.rgb * externalDisplay.a +
+            externalDisplay.rgb * saturate(transmission));
 
         if (_LensSeamMode > 0.5 && lensDomain.valid > 0.5)
         {
@@ -1546,6 +1907,17 @@ Shader "Hidden/CustomNightVision"
                 nightVision,
                 _LensSeamColor.rgb,
                 saturate(seamComposite));
+        }
+
+        // See-through eyepiece (external API): the eyepiece's combiner passes part of the direct
+        // view, straight and undistorted, and adds the tube's image to it, so the tube's image only
+        // stands out while the scene is dark. In bright light the tube cuts out and the direct view
+        // is what is left. Neutral (opaque eyepiece) when unused.
+        if (_LensSeeThroughEnabled > 0.5 && lensDomain.ownerIndex > -0.5)
+        {
+            float seeThrough = saturate(ExternalLensComponent(_LensSeeThrough, lensDomain.ownerIndex));
+            if (seeThrough > 0.0)
+                nightVision = original.rgb * seeThrough + nightVision * BrightCutoffAt(lensDomain.ownerIndex);
         }
 
         float3 result = lerp(original.rgb, nightVision, lensMask);

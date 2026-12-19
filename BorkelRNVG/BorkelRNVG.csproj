@@ -1,4 +1,4 @@
-﻿<Project Sdk="Microsoft.NET.Sdk">
+<Project Sdk="Microsoft.NET.Sdk">
 
     <PropertyGroup>
         <TargetFramework>netstandard2.1</TargetFramework>
@@ -9,11 +9,20 @@
         <LangVersion>latest</LangVersion>
     </PropertyGroup>
 
+    <!-- Local install. Each one can be set in BorkelRNVG.csproj.user instead (not committed). -->
+    <PropertyGroup>
+        <!-- The SPT folder: three up from this project, the same place the references above point to. -->
+        <SPTPath Condition="'$(SPTPath)' == ''">$([System.IO.Path]::GetFullPath('$(MSBuildProjectDirectory)\..\..\..'))</SPTPath>
+        <!-- The mod's folder under BepInEx\plugins. Must match the installed one, or two copies load. -->
+        <BorkelPluginFolder Condition="'$(BorkelPluginFolder)' == ''">$(MSBuildProjectName)</BorkelPluginFolder>
+        <!-- brnvg_shaders.bundle as built in Unity. Empty = use the one already in Resources\Assets\Shaders. -->
+        <ShaderBundleSource Condition="'$(ShaderBundleSource)' == ''"></ShaderBundleSource>
+    </PropertyGroup>
+
     <ItemGroup>
         <PackageReference Include="BepInEx.Analyzers" Version="1.0.8" PrivateAssets="all"/>
         <PackageReference Include="BepInEx.Core" Version="5.4.21"/>
         <PackageReference Include="BepInEx.PluginInfoProps" Version="2.1.0"/>
-        <PackageReference Include="UnityEngine.Modules" Version="2019.4.39" IncludeAssets="compile"/>
     </ItemGroup>
 
     <ItemGroup Condition="'$(TargetFramework.TrimEnd(`0123456789`))' == 'net'">
@@ -21,6 +30,52 @@
     </ItemGroup>
 
     <ItemGroup>
+        <!-- Unity from the game's own Managed folder (as CAG does), instead of the
+             UnityEngine.Modules 2019.4.39 NuGet package. -->
+        <Reference Include="UnityEngine">
+            <HintPath>..\..\..\EscapeFromTarkov_Data\Managed\UnityEngine.dll</HintPath>
+            <Private>False</Private>
+        </Reference>
+        <Reference Include="UnityEngine.CoreModule">
+            <HintPath>..\..\..\EscapeFromTarkov_Data\Managed\UnityEngine.CoreModule.dll</HintPath>
+            <Private>False</Private>
+        </Reference>
+        <Reference Include="UnityEngine.PhysicsModule">
+            <HintPath>..\..\..\EscapeFromTarkov_Data\Managed\UnityEngine.PhysicsModule.dll</HintPath>
+            <Private>False</Private>
+        </Reference>
+        <Reference Include="UnityEngine.AssetBundleModule">
+            <HintPath>..\..\..\EscapeFromTarkov_Data\Managed\UnityEngine.AssetBundleModule.dll</HintPath>
+            <Private>False</Private>
+        </Reference>
+        <Reference Include="UnityEngine.ImageConversionModule">
+            <HintPath>..\..\..\EscapeFromTarkov_Data\Managed\UnityEngine.ImageConversionModule.dll</HintPath>
+            <Private>False</Private>
+        </Reference>
+        <Reference Include="UnityEngine.IMGUIModule">
+            <HintPath>..\..\..\EscapeFromTarkov_Data\Managed\UnityEngine.IMGUIModule.dll</HintPath>
+            <Private>False</Private>
+        </Reference>
+        <Reference Include="UnityEngine.TextRenderingModule">
+            <HintPath>..\..\..\EscapeFromTarkov_Data\Managed\UnityEngine.TextRenderingModule.dll</HintPath>
+            <Private>False</Private>
+        </Reference>
+        <Reference Include="UnityEngine.InputLegacyModule">
+            <HintPath>..\..\..\EscapeFromTarkov_Data\Managed\UnityEngine.InputLegacyModule.dll</HintPath>
+            <Private>False</Private>
+        </Reference>
+        <Reference Include="UnityEngine.AudioModule">
+            <HintPath>..\..\..\EscapeFromTarkov_Data\Managed\UnityEngine.AudioModule.dll</HintPath>
+            <Private>False</Private>
+        </Reference>
+        <Reference Include="UnityEngine.UnityWebRequestModule">
+            <HintPath>..\..\..\EscapeFromTarkov_Data\Managed\UnityEngine.UnityWebRequestModule.dll</HintPath>
+            <Private>False</Private>
+        </Reference>
+        <Reference Include="UnityEngine.UnityWebRequestAudioModule">
+            <HintPath>..\..\..\EscapeFromTarkov_Data\Managed\UnityEngine.UnityWebRequestAudioModule.dll</HintPath>
+            <Private>False</Private>
+        </Reference>
         <Reference Include="Assembly-CSharp">
             <HintPath>..\..\..\EscapeFromTarkov_Data\Managed\Assembly-CSharp.dll</HintPath>
             <Private>False</Private>
@@ -119,16 +174,19 @@
     </ItemGroup>
 
     <ItemGroup>
-        <Content Include="BorkelRNVG.csproj.user" />
-    </ItemGroup>
-
-    <ItemGroup>
       <Folder Include="Resources\Assets\NVG\" />
     </ItemGroup>
 
+    <!-- The shader bundle built in Unity goes into Resources first, so the copy below and the repo both get it. -->
+    <Target Name="CopyShaderBundle" BeforeTargets="CopyToSPT" Condition="'$(ShaderBundleSource)' != ''">
+        <Error Condition="!Exists('$(ShaderBundleSource)')" Text="ShaderBundleSource not found: $(ShaderBundleSource)" />
+        <Copy SourceFiles="$(ShaderBundleSource)" DestinationFiles="$(MSBuildProjectDirectory)\Resources\Assets\Shaders\brnvg_shaders.bundle" SkipUnchangedFiles="true" />
+        <Message Importance="high" Text="Shader bundle copied from $(ShaderBundleSource)" />
+    </Target>
+
     <Target Name="CopyToSPT" AfterTargets="AfterBuild" Condition="'$(SPTPath)' != ''">
         <PropertyGroup>
-            <ModsDirectoryPath>$(SPTPath)\BepInEx\plugins\$(MSBuildProjectName)</ModsDirectoryPath>
+            <ModsDirectoryPath>$(SPTPath)\BepInEx\plugins\$(BorkelPluginFolder)</ModsDirectoryPath>
         </PropertyGroup>
 
         <Message Importance="high" Text="Copying mods to $(ModsDirectoryPath)" />
