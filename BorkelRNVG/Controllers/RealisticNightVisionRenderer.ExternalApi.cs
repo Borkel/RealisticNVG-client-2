@@ -4,26 +4,9 @@ using UnityEngine;
 
 namespace BorkelRNVG.Controllers
 {
-// Optional hooks for other mods that add optics or displays to a tube:
-//   - in front of the objective, an iris (transmission, aperture) or a clip-on thermal that
-//     projects its image into the objective (injection: amplified by the tube like scene light);
-//   - behind the tube, a rear-projection display combined into the eyepiece path, as on
-//     integrated fusion goggles (display: seen in its own colour, never amplified);
-//   - the goggle's own geometry: an objective that is not in line with its eyepiece (folded optics,
-//     as on low-profile goggles), and see-through eyepieces whose combiner also passes the direct
-//     view, with the tube cutting out in bright light.
-//
-// Nothing here changes the image unless another mod calls it. With no callers every value is
-// neutral (transmission 1, aperture 1, no injection, no display) and the effect renders exactly
-// as before.
-//
-// Values are kept per caller ("owner", any object the caller keeps, usually itself) and per tube
-// index. They are cleared every time ConfigureRuntime applies a goggle's settings, just before
-// LayoutChanged is raised, so callers resend theirs from that event. They are also cleared when
-// the renderer is destroyed.
-//
-// Tube indices follow the order of the layout's Lenses list: monocular 0; binocular 0 left,
-// 1 right; quadnods 0 outer left to 3 outer right.
+// Optional hooks for other mods: an iris or clip-on in front of a tube, a display behind it, and the goggle's geometry.
+// With no callers every value is neutral and nothing changes. Values are kept per owner and tube (Lenses order), and
+// cleared when a goggle's settings are applied, just before LayoutChanged: resend them from that event.
 public sealed partial class RealisticNightVisionRenderer
 {
     // Raised when the API changes shape. Callers check it before using anything here.
@@ -51,11 +34,15 @@ public sealed partial class RealisticNightVisionRenderer
         public readonly Vector4[] Objective = new Vector4[MaximumLensDefinitions];
         public Vector4 SeeThrough = Vector4.zero;
         public Vector4 BrightCutoff = Vector4.zero;
+        public Color SeeThroughTint = Color.white;
+        public Vector2 ViewOffset;
     }
 
     private static readonly int LensTransmissionId = Shader.PropertyToID("_LensTransmission");
     private static readonly int LensApertureId = Shader.PropertyToID("_LensAperture");
     private static readonly int LensApertureMinId = Shader.PropertyToID("_LensApertureMin");
+    private static readonly int LensGainHeadroomId = Shader.PropertyToID("_LensGainHeadroom");
+    private static readonly int ExposureTransmissionShiftId = Shader.PropertyToID("_ExposureTransmissionShift");
     private static readonly int LensInjectTexId = Shader.PropertyToID("_LensInjectTex");
     private static readonly int LensInjectEnabledId = Shader.PropertyToID("_LensInjectEnabled");
     private static readonly int LensDisplayTexId = Shader.PropertyToID("_LensDisplayTex");
@@ -66,6 +53,7 @@ public sealed partial class RealisticNightVisionRenderer
     private static readonly int LensProjectionId = Shader.PropertyToID("_LensProjection");
     private static readonly int LensSeeThroughId = Shader.PropertyToID("_LensSeeThrough");
     private static readonly int LensBrightCutoffId = Shader.PropertyToID("_LensBrightCutoff");
+    private static readonly int LensSeeThroughTintId = Shader.PropertyToID("_LensSeeThroughTint");
     private static readonly int LensSeeThroughEnabledId = Shader.PropertyToID("_LensSeeThroughEnabled");
 
     private static readonly int[] LensObjectiveIds =
@@ -90,6 +78,15 @@ public sealed partial class RealisticNightVisionRenderer
     private readonly Vector4[] externalInjectionUpload = new Vector4[MaximumLensDefinitions];
     private readonly Vector4[] externalObjectiveUpload = new Vector4[MaximumLensDefinitions];
 
+    // Gain a tube has in reserve above its normal maximum, used only to make up for light an accessory
+    // takes away. Beyond it the picture darkens.
+    private const float MaximumGainHeadroomEV = 4f;
+    private const float LowestTransmission = 0.0001f;
+
+    // This frame's combined transmission per tube, and the last one the exposure was worked out with.
+    private Vector4 externalTransmission = Vector4.one;
+    private Vector4 exposedTransmission = Vector4.one;
+
     // True while some tube has an objective offset: the parallax needs the depth texture.
     private bool externalObjectivesActive;
 
@@ -111,6 +108,7 @@ public sealed partial class RealisticNightVisionRenderer
             ? lensTexture.width / (float)lensTexture.height
             : 1f;
         float scale = Mathf.Max(opticTextureScale, 0.0001f);
+        Vector2 center = opticTextureCenter + ExternalViewOffsetUV(screenAspect);
         int enabledCount = 0;
 
         for (int index = 0; index < MaximumLensDefinitions; index++)
@@ -123,8 +121,8 @@ public sealed partial class RealisticNightVisionRenderer
                 // Inverse of OpticTextureUV in CustomNightVision.shader.
                 circles[index] = enabled
                     ? new Vector4(
-                        (definition.centerUV.x - 0.5f) * scale * opticAspect / screenAspect + opticTextureCenter.x,
-                        (definition.centerUV.y - 0.5f) * scale + opticTextureCenter.y,
+                        (definition.centerUV.x - 0.5f) * scale * opticAspect / screenAspect + center.x,
+                        (definition.centerUV.y - 0.5f) * scale + center.y,
                         definition.radiusInTextureHeights * scale,
                         1f)
                     : Vector4.zero;
@@ -141,7 +139,9 @@ public sealed partial class RealisticNightVisionRenderer
     }
 
     // Light reaching one tube, 0-1 (1 = unchanged). Applied to the scene light only, before
-    // exposure, bloom and noise. Values from several owners multiply.
+    // exposure, bloom and noise. The tube's automatic gain follows a change in the same frame, and may go
+    // up to 4 EV past its normal maximum (with more grain) to make up for the light lost; past that the
+    // picture darkens. Values from several owners multiply.
     public void SetLensTransmission(object owner, int lensIndex, float transmission)
     {
         if (!ValidLensIndex(lensIndex))
@@ -154,11 +154,8 @@ public sealed partial class RealisticNightVisionRenderer
         input.Transmission[lensIndex] = Mathf.Clamp01(transmission);
     }
 
-    // Aperture diameter of one tube relative to fully open, 0-1 (1 = unchanged). Scales the
-    // near-focus blur: a smaller aperture keeps closer objects sharp (the near limit of sharp focus
-    // moves in with the diameter, as depth of field does), both at each pixel and in how far
-    // blurred foreground spreads. Several owners: smallest wins. Fused tubes: the sharper wins.
-    // Needs the near-focus blur on for the goggle.
+    // Aperture diameter relative to fully open (0-1). A smaller one keeps closer objects sharp. Needs the near-focus blur.
+    // Several owners: smallest wins.
     public void SetLensRelativeAperture(object owner, int lensIndex, float diameterFraction)
     {
         if (!ValidLensIndex(lensIndex))
@@ -182,11 +179,8 @@ public sealed partial class RealisticNightVisionRenderer
         input.InjectionTexture = image;
     }
 
-    // Adds the owner's injection texture to one tube's input light, inside a circle centred on
-    // that tube: radiusFraction of the tube radius, edgeSoftness in optic texture heights, scaled
-    // by strength. It is added after the spectral conversion and the near-focus blur, so it stays
-    // sharp, and counts toward the tube's exposure. strength 0 turns it off.
-    // Only one injection is drawn at a time: the first owner that has a texture and an enabled tube.
+    // Adds a texture to one tube's input light, in a circle of radiusFraction of the tube radius. Amplified by the tube, and
+    // a quarter of it counts toward exposure. strength 0 turns it off. Only the first owner's is drawn.
     public void SetLensInjection(object owner, int lensIndex, float radiusFraction,
         float edgeSoftness, float strength)
     {
@@ -214,13 +208,9 @@ public sealed partial class RealisticNightVisionRenderer
         input.DisplayTexture = image;
     }
 
-    // A rear-projection display on one tube, combined after the tube and before the eyepiece.
-    // It is seen in its own colour and is never amplified: no gain, noise, bloom or exposure
-    // effect. It does get the eyepiece's distortion, vignette, seams and mask overlay.
-    // brightness scales the display (0 = off). combinerTransmission is how much of the tube's own
-    // image passes the beam combiner (1 = none lost); it applies even while the display is off,
-    // because the combiner glass stays in the path. Several owners: combiners multiply. Only one
-    // display image is drawn at a time: the first owner that has a texture and a lit tube.
+    // A display combined after the tube: its own colour, never amplified. brightness 0 = off. combinerTransmission is the share
+    // of the tube's image that passes the combiner, applied even while the display is off (several owners multiply).
+    // Only the first owner's display is drawn.
     public void SetLensDisplay(object owner, int lensIndex, float brightness,
         float combinerTransmission)
     {
@@ -235,7 +225,6 @@ public sealed partial class RealisticNightVisionRenderer
         input.DisplayCombiner[lensIndex] = Mathf.Clamp01(combinerTransmission);
     }
 
-    // Removes everything this owner set.
     // Where one tube's objective sits relative to the eye it serves, in metres of view space:
     // x right, y up, z forward. The tube's image becomes the view from there, laid over the eye's
     // directions, so near things shift (parallax) the way they do on goggles whose objectives are
@@ -251,12 +240,9 @@ public sealed partial class RealisticNightVisionRenderer
             : Vector4.zero;
     }
 
-    // A see-through eyepiece: its combiner passes directTransmission (0-1) of the direct view,
-    // straight and undistorted, and adds the tube's image on top. 0 = a conventional, opaque
-    // eyepiece. brightCutoff (0 = none) shuts the tube off in bright light, leaving the direct view:
-    // it is how far past the point where the tube reaches its lowest gain the scene may get (1 = right
-    // there; the tube fades out between 1x and 1.5x of it). Needs auto exposure. Several owners: the
-    // largest of each wins.
+    // A see-through eyepiece: directTransmission (0-1) of the direct view with the tube's image added. brightCutoff (0 = none)
+    // is how far past the tube's lowest gain the scene may get before the tube starts to fade, gone at 3x that; needs auto exposure.
+    // Several owners: largest wins.
     public void SetLensSeeThrough(object owner, int lensIndex, float directTransmission, float brightCutoff)
     {
         ExternalLensInput input = ExternalInputFor(owner);
@@ -267,6 +253,34 @@ public sealed partial class RealisticNightVisionRenderer
         input.BrightCutoff[lensIndex] = Mathf.Max(brightCutoff, 0f);
     }
 
+    // Colour of the see-through eyepieces' glass or filter, multiplied into the direct view (linear values, not
+    // gamma). White = clear. Several owners multiply.
+    public void SetSeeThroughTint(object owner, Color linearTint)
+    {
+        ExternalLensInput input = ExternalInputFor(owner);
+        if (input != null)
+            input.SeeThroughTint = linearTint;
+    }
+
+    // Moves the whole goggle view (tubes, housing, mask) across the screen, in screen heights: x right, y up. The
+    // scene stays where it is. Several owners add up.
+    public void SetViewOffset(object owner, Vector2 screenHeights)
+    {
+        ExternalLensInput input = ExternalInputFor(owner);
+        if (input != null)
+            input.ViewOffset = screenHeights;
+    }
+
+    private Vector2 ExternalViewOffsetUV(float screenAspect)
+    {
+        Vector2 offset = Vector2.zero;
+        foreach (ExternalLensInput input in externalInputs.Values)
+            offset += input.ViewOffset;
+
+        return new Vector2(offset.x / Mathf.Max(screenAspect, 0.0001f), offset.y);
+    }
+
+    // Removes everything this owner set.
     public void ClearOwner(object owner)
     {
         if (owner != null)
@@ -318,6 +332,13 @@ public sealed partial class RealisticNightVisionRenderer
         }
     }
 
+    // How far one tube's gain has to move for the change in its transmission since the last exposure.
+    private float ExposureTransmissionShift(int lensIndex)
+    {
+        return Mathf.Log(Mathf.Max(exposedTransmission[lensIndex], LowestTransmission) /
+            Mathf.Max(externalTransmission[lensIndex], LowestTransmission), 2f);
+    }
+
     // Called from SetFrameProperties every frame, so the material always holds neutral values
     // when no one has set anything.
     private void SetExternalLensProperties()
@@ -328,6 +349,7 @@ public sealed partial class RealisticNightVisionRenderer
         Vector4 displayBrightness = Vector4.zero;
         Vector4 seeThrough = Vector4.zero;
         Vector4 brightCutoff = Vector4.zero;
+        Color seeThroughTint = Color.white;
         Texture injectionTexture = null;
         Texture displayTexture = null;
         Array.Clear(externalInjectionUpload, 0, externalInjectionUpload.Length);
@@ -335,6 +357,8 @@ public sealed partial class RealisticNightVisionRenderer
 
         foreach (ExternalLensInput input in externalInputs.Values)
         {
+            seeThroughTint *= input.SeeThroughTint;
+
             for (int index = 0; index < MaximumLensDefinitions; index++)
             {
                 transmission[index] *= input.Transmission[index];
@@ -374,6 +398,13 @@ public sealed partial class RealisticNightVisionRenderer
             Array.Copy(input.Injection, externalInjectionUpload, MaximumLensDefinitions);
         }
 
+        externalTransmission = transmission;
+        Vector4 headroom = Vector4.zero;
+        for (int index = 0; index < MaximumLensDefinitions; index++)
+            headroom[index] = Mathf.Clamp(-Mathf.Log(Mathf.Max(transmission[index], LowestTransmission), 2f),
+                0f, MaximumGainHeadroomEV);
+
+        material.SetVector(LensGainHeadroomId, headroom);
         material.SetVector(LensTransmissionId, transmission);
         material.SetVector(LensApertureId, aperture);
         material.SetFloat(LensApertureMinId,
@@ -407,6 +438,7 @@ public sealed partial class RealisticNightVisionRenderer
 
         material.SetVector(LensSeeThroughId, seeThrough);
         material.SetVector(LensBrightCutoffId, brightCutoff);
+        material.SetVector(LensSeeThroughTintId, seeThroughTint);
         material.SetFloat(LensSeeThroughEnabledId, seeThrough != Vector4.zero ? 1f : 0f);
 
         if (objectives != externalObjectivesActive)

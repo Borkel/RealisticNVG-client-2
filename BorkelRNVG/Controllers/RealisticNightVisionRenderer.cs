@@ -749,7 +749,7 @@ public sealed partial class RealisticNightVisionRenderer : MonoBehaviour
         material.SetVector(SourceSizeId,
             new Vector4(source.width, source.height, 1f / source.width, 1f / source.height));
         material.SetVector("_LensCenter",
-            new Vector4(opticTextureCenter.x, opticTextureCenter.y, 0f, 0f));
+            opticTextureCenter + ExternalViewOffsetUV(source.width / (float)Mathf.Max(source.height, 1)));
 
         float opticAspect = lensTexture.height > 0
             ? lensTexture.width / (float)lensTexture.height
@@ -1018,6 +1018,7 @@ public sealed partial class RealisticNightVisionRenderer : MonoBehaviour
                 material.SetTexture(ExposureHistoryId, exposureRead[lensIndex]);
                 material.SetFloat("_ExposureHistoryValid", exposureHistoryValid ? 1f : 0f);
                 material.SetFloat("_DeltaTime", deltaTime);
+                material.SetFloat(ExposureTransmissionShiftId, ExposureTransmissionShift(lensIndex));
                 Graphics.Blit(luminance, exposureWrite[lensIndex], material, PassExposureAdapt);
                 Swap(ref exposureRead[lensIndex], ref exposureWrite[lensIndex]);
             }
@@ -1027,6 +1028,7 @@ public sealed partial class RealisticNightVisionRenderer : MonoBehaviour
             }
         }
         exposureHistoryValid = true;
+        exposedTransmission = externalTransmission;
     }
 
     private void EnsureExposureBuffers()

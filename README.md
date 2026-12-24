@@ -37,6 +37,13 @@ changes nothing. See
   amplified, and shares the eyepiece's distortion, vignette, seams and mask overlay. The texture is RGBA (colour +
   coverage), so the caller draws the display's shape. `combinerTransmission` is how much of the tube image passes the
   beam combiner.
+- `SetLensObjectiveOffset(owner, lens, offsetMetres)` (version 2): where a tube's objective sits relative to the eye, for
+  goggles with folded optics. Near things shift the way they do through the real goggle.
+- `SetLensSeeThrough(owner, lens, directTransmission, brightCutoff)` (version 2): a see-through eyepiece that adds the
+  tube's image to the direct view, with an optional bright-light cutoff.
+- `SetSeeThroughTint(owner, linearTint)` (version 2): colour of the see-through eyepieces' glass or filter.
+- `SetViewOffset(owner, screenHeights)` (version 2): moves the whole goggle view (tubes, housing, mask) across the
+  screen. The scene stays where it is.
 - `ClearOwner(owner)` removes everything that owner set.
 - `LayoutChanged` fires after a goggle's settings are applied. Values from other mods are cleared just before it,
   so resend them from the event.

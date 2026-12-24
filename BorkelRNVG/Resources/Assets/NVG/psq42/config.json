@@ -1,0 +1,18 @@
+{
+  "itemId": "6af9ccf0250e9b143053f7c8",
+  "category": "20. Modded NVGs - PSQ-42",
+  "shader": {
+    "phosphorRed": 0.596078,
+    "phosphorGreen": 0.839216,
+    "phosphorBlue": 0.988235,
+    "maximumExposureEV": 4.5,
+    "brightSceneSpeed": 40.0,
+    "noiseIntensity": 0.38,
+    "scintillation": 0.2,
+    "noiseFadeEndLuminance": 0.08,
+    "lensLayout": "binocular",
+    "fixedPatternNoise": 0.01,
+    "hazeCenterStrength": 0.05,
+    "hazeVeilStrength": 0.05
+  }
+}

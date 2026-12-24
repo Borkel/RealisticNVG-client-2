@@ -6,10 +6,13 @@
     "phosphorGreen": 0.839216,
     "phosphorBlue": 0.988235,
     "maximumExposureEV": 4.0,
-    "brightSceneSpeed": 30.0,
-    "noiseIntensity": 0.5,
-    "scintillation": 0.35,
+    "brightSceneSpeed": 35.0,
+    "noiseIntensity": 0.48,
+    "scintillation": 0.26,
     "noiseFadeEndLuminance": 0.1,
-    "lensLayout": "binocular"
+    "lensLayout": "binocular",
+    "fixedPatternNoise": 0.014,
+    "hazeCenterStrength": 0.07,
+    "hazeVeilStrength": 0.06
   }
 }

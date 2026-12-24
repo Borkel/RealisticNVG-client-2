@@ -2,14 +2,17 @@
   "itemId": "6974cf52ee1fb8a0683b8d9d",
   "category": "20. Modded NVGs - DTNVS (Green)",
   "shader": {
-    "phosphorRed": 0.596078,
-    "phosphorGreen": 0.839216,
-    "phosphorBlue": 0.988235,
+    "phosphorRed": 0.392157,
+    "phosphorGreen": 1.0,
+    "phosphorBlue": 0.27451,
     "maximumExposureEV": 4.0,
-    "brightSceneSpeed": 30.0,
-    "noiseIntensity": 0.5,
-    "scintillation": 0.35,
+    "brightSceneSpeed": 35.0,
+    "noiseIntensity": 0.48,
+    "scintillation": 0.26,
     "noiseFadeEndLuminance": 0.1,
-    "lensLayout": "binocular"
+    "lensLayout": "binocular",
+    "fixedPatternNoise": 0.014,
+    "hazeCenterStrength": 0.07,
+    "hazeVeilStrength": 0.06
   }
 }
