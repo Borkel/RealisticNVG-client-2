@@ -1,0 +1,18 @@
+{
+  "itemId": "6aece3759b55c16086112d9e",
+  "category": "20. Modded NVGs - F-PANO",
+  "shader": {
+    "phosphorRed": 0.596078,
+    "phosphorGreen": 0.839216,
+    "phosphorBlue": 0.988235,
+    "maximumExposureEV": 4.5,
+    "brightSceneSpeed": 40.0,
+    "noiseIntensity": 0.35,
+    "scintillation": 0.18,
+    "noiseFadeEndLuminance": 0.08,
+    "lensLayout": "quadnods",
+    "fixedPatternNoise": 0.01,
+    "hazeCenterStrength": 0.05,
+    "hazeVeilStrength": 0.05
+  }
+}

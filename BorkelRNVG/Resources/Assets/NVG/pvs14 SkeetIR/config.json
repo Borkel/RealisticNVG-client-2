@@ -1,0 +1,18 @@
+{
+  "itemId": "6af8bebd979735ba4efe9805",
+  "category": "20. Modded NVGs - PVS-14 + SkeetIR",
+  "shader": {
+    "phosphorRed": 0.392157,
+    "phosphorGreen": 1.0,
+    "phosphorBlue": 0.27451,
+    "maximumExposureEV": 3.5,
+    "brightSceneSpeed": 12.0,
+    "noiseIntensity": 0.85,
+    "scintillation": 0.5,
+    "noiseFadeEndLuminance": 0.12,
+    "lensLayout": "binocular",
+    "fixedPatternNoise": 0.026,
+    "hazeCenterStrength": 0.16,
+    "hazeVeilStrength": 0.12
+  }
+}
