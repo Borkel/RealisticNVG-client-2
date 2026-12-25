@@ -12,7 +12,7 @@ using UnityEngine;
 
 namespace BorkelRNVG
 {
-    [BepInPlugin("com.borkel.nvgmasks", "Borkel's Realistic NVGs", "3.0.3")]
+    [BepInPlugin("com.borkel.nvgmasks", "Borkel's Realistic NVGs", "3.0.5")]
     public class Plugin : BaseUnityPlugin
     {
         public static new ManualLogSource Logger;
