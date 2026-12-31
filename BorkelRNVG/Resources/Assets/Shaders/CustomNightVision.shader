@@ -25,6 +25,16 @@ Shader "Hidden/CustomNightVision"
         [HideInInspector] [NoScaleOffset] _LensInjectTex ("Lens injection", 2D) = "black" {}
         [HideInInspector] [NoScaleOffset] _LensDisplayTex ("Lens rear display", 2D) = "black" {}
         [HideInInspector] _LensDisplayCombiner ("Lens display combiner", Vector) = (1, 1, 1, 1)
+        [HideInInspector] _LensTubesEnabled ("Different image tubes", Float) = 0
+        [HideInInspector] _LensImageEnabled ("Image tube sharpness, halo and glow", Float) = 0
+        [HideInInspector] _LensBlurPixels ("Image tube blur", Vector) = (0, 0, 0, 0)
+        [HideInInspector] _LensHalo ("Image tube halo", Vector) = (1, 1, 1, 1)
+        [HideInInspector] _LensGlow ("Image tube glow", Vector) = (0, 0, 0, 0)
+        [HideInInspector] [NoScaleOffset] _LensMarksTex ("Image tube blemishes", 2D) = "gray" {}
+        [HideInInspector] _LensMarksEnabled ("Blemishes enabled", Float) = 0
+        [HideInInspector] _LensEmpty ("Missing image tubes", Vector) = (0, 0, 0, 0)
+        [HideInInspector] _LensEmptyLight ("Light inside missing tubes", Vector) = (0, 0, 0, 0)
+        [HideInInspector] _LensEmptyEnabled ("Missing tubes enabled", Float) = 0
     }
 
     CGINCLUDE
@@ -167,6 +177,29 @@ Shader "Hidden/CustomNightVision"
     float4 _LensBrightCutoff;
     float4 _LensSeeThroughTint;
     float _LensSeeThroughEnabled;
+
+    // Image tubes (external API), per tube: where one differs from the goggle's settings, its phosphor, gain limit
+    // and noise. Marks: one channel per tube, 0.5 clean. Empty: no tube there, 1 = the direct view.
+    float _LensTubesEnabled;
+    float4 _LensPhosphor0;
+    float4 _LensPhosphor1;
+    float4 _LensPhosphor2;
+    float4 _LensPhosphor3;
+    float4 _LensEVLimit;
+    float4 _LensNoiseScale;
+    float4 _LensFixedPattern;
+    float4 _LensScintillation;
+    // Per tube: blur in pixels (standard deviation), bloom against the goggle's, and light added before the gain.
+    float _LensImageEnabled;
+    float4 _LensBlurPixels;
+    float4 _LensHalo;
+    float4 _LensGlow;
+    sampler2D _LensMarksTex;
+    float _LensMarksEnabled;
+    float4 _LensEmpty;
+    float _LensEmptyEnabled;
+    // rgb: lamps inside the housing. a: 0 the goggle's own two lenses, 1 plain windows.
+    float4 _LensEmptyLight;
 
     struct v2f
     {
@@ -588,6 +621,91 @@ Shader "Hidden/CustomNightVision"
         }
 
         return float4(light, combiner);
+    }
+
+    // One tube's blemishes at this pixel: x what they leave of its picture, y the glow they add.
+    float2 TubeMarksAt(float index, float2 opticUV)
+    {
+        float4 definition = LensDefinitionAt(index);
+        float2 local = LensPhysicalOffset(opticUV, definition.xy) / max(definition.z, 0.0001);
+        float4 texel = tex2Dlod(_LensMarksTex, float4(saturate(local * 0.5 + 0.5), 0.0, 0.0));
+        float value = ExternalLensComponent(texel, index) * 255.0;
+        return float2(saturate(value / 128.0), saturate((value - 128.0) / 127.0));
+    }
+
+    // As the eyes fuse them: a spot on one tube is half there where another tube shows the same place clean.
+    float2 FusedTubeMarks(float2 opticUV, float4 weights)
+    {
+        return TubeMarksAt(0.0, opticUV) * weights.x +
+            TubeMarksAt(1.0, opticUV) * weights.y +
+            TubeMarksAt(2.0, opticUV) * weights.z +
+            TubeMarksAt(3.0, opticUV) * weights.w;
+    }
+
+    // Through a housing with no image tube in it. The objective and the eyepiece are left, too far apart to work together:
+    // a small round patch of the scene in the middle, out of focus, dim and upside down (turning it is the tube's job), and
+    // the dark inside of the barrel around it. Fused tubes show one patch.
+    float3 HollowView(float2 screenUV, float2 opticUV, float ownerIndex)
+    {
+        float ownerGroup = LensFusionGroupAt(ownerIndex);
+        float3 middle = float3(0.0, 0.0, 0.0);
+        float count = 0.0;
+
+        [unroll]
+        for (int k = 0; k < 4; k++)
+        {
+            float4 definition = LensDefinitionAt((float)k);
+            float counts = LensDefinitionEnabledAt((float)k) *
+                step(0.5, ExternalLensComponent(_LensEmpty, (float)k)) *
+                (1.0 - step(0.25, abs(LensFusionGroupAt((float)k) - ownerGroup)));
+            middle += definition.xyz * counts;
+            count += counts;
+        }
+
+        middle /= max(count, 1.0);
+
+        float radius = max(middle.z, 0.0001);
+        float2 local = LensPhysicalOffset(opticUV, middle.xy) / radius;
+        float2 radiusUV = float2(_SourceSize.y / max(_SourceSize.x, 1.0), 1.0) * radius * _OpticTextureScale;
+        float2 middleUV = screenUV - local * radiusUV;
+        float away = length(local);
+
+        // The patch holds most of what the goggle would show.
+        float2 seenUV = middleUV - local * 1.9 * radiusUV;
+        float3 blurred = float3(0.0, 0.0, 0.0);
+        float turn = Hash12(floor(screenUV * _SourceSize.xy)) * 6.2831853;
+
+        [loop]
+        for (int tap = 0; tap < 40; tap++)
+        {
+            float angle = tap * 2.3999632 + turn;
+            float reach = sqrt((tap + 0.5) / 40.0) * 0.2;
+            float2 at = seenUV + float2(cos(angle), sin(angle)) * reach * radiusUV;
+            blurred += SampleSource(saturate(at)).rgb;
+        }
+
+        blurred /= 40.0;
+
+        float visible = 1.0 - smoothstep(0.33, 0.47, away);
+        float falloff = 1.0 - 0.35 * saturate(away / 0.45);
+        // Coated glass passes a little less blue.
+        float3 result = blurred * float3(1.0, 0.94, 0.8) * visible * falloff;
+
+        // Lens edges and threads catch some of the light that comes in.
+        float rings = exp(-pow((away - 0.56) / 0.02, 2.0)) * 0.6 +
+            exp(-pow((away - 0.74) / 0.035, 2.0)) +
+            exp(-pow((away - 0.9) / 0.02, 2.0)) * 0.7;
+        float side = 0.55 + 0.45 * dot(local / max(away, 0.0001), float2(0.25, -0.97));
+        result += blurred * float3(1.0, 0.9, 0.8) * (rings * side * 0.13 + 0.03 * (1.0 - 0.5 * away));
+
+        // Plain windows instead of lenses: the scene as it is, a little dimmer.
+        result = lerp(result, SampleSource(screenUV).rgb * 0.8, saturate(_LensEmptyLight.a));
+
+        // Lamps in the barrel shine on its wall, and off both windows into the eye.
+        float wall = 0.35 + 0.95 * pow(saturate(away), 3.0) + rings * 0.35;
+        result += _LensEmptyLight.rgb * wall;
+
+        return result;
     }
 
     float OpticDistanceToPixels(float distance)
@@ -1643,6 +1761,31 @@ Shader "Hidden/CustomNightVision"
         // An objective not in line with its eyepiece (external API) sees from its own position.
         warpedUV = ObjectiveParallaxUV(i.uv, warpedUV, lensDomain.ownerIndex);
         float3 sharpScene = SampleSource(warpedUV).rgb;
+
+        // What the image tubes can't resolve (external API): the centre and a ring around it, together a blur of the
+        // wanted width.
+        if (_LensImageEnabled > 0.5 && lensDomain.ownerIndex > -0.5)
+        {
+            float blurPixels = dot(
+                ExternalTubeWeights(OpticTextureUV(i.uv), lensDomain.ownerIndex),
+                _LensBlurPixels);
+            if (blurPixels > 0.25)
+            {
+                float2 across = blurPixels * 1.58 / max(_SourceSize.xy, 1.0);
+                float2 diagonal = across * 0.7071;
+                float3 ring =
+                    SampleSource(saturate(warpedUV + float2(across.x, 0.0))).rgb +
+                    SampleSource(saturate(warpedUV - float2(across.x, 0.0))).rgb +
+                    SampleSource(saturate(warpedUV + float2(0.0, across.y))).rgb +
+                    SampleSource(saturate(warpedUV - float2(0.0, across.y))).rgb +
+                    SampleSource(saturate(warpedUV + diagonal)).rgb +
+                    SampleSource(saturate(warpedUV - diagonal)).rgb +
+                    SampleSource(saturate(warpedUV + float2(diagonal.x, -diagonal.y))).rgb +
+                    SampleSource(saturate(warpedUV + float2(-diagonal.x, diagonal.y))).rgb;
+                sharpScene = sharpScene * 0.2 + ring * 0.1;
+            }
+        }
+
         float3 opticalScene = sharpScene;
 
         if (_OpticalHazeEnabled > 0.5)
@@ -1772,16 +1915,16 @@ Shader "Hidden/CustomNightVision"
         float externalExtraEV = 0.0;
         float4 externalTubeGain = float4(1.0, 1.0, 1.0, 1.0);
         if (lensDomain.ownerIndex > -0.5 &&
-            (_LensInjectEnabled > 0.5 || any(_LensTransmission != 1.0)))
+            (_LensInjectEnabled > 0.5 || _LensTubesEnabled > 0.5 || _LensImageEnabled > 0.5 || any(_LensTransmission != 1.0)))
         {
             float4 tubeEV = float4(ExposureEVAt(0.0), ExposureEVAt(1.0),
                 ExposureEVAt(2.0), ExposureEVAt(3.0));
-            tubeEV = lerp(_ManualExposureEV.xxxx,
-                min(tubeEV, _ManualExposureEVLimit + _LensGainHeadroom),
+            tubeEV = lerp(min(_ManualExposureEV.xxxx, _LensEVLimit),
+                min(tubeEV, _LensEVLimit + _LensGainHeadroom),
                 saturate(_AutoExposure));
             externalTubeGain = max(_GlobalGainMultiplier, 0.0) * exp2(tubeEV);
 
-            if (any(_LensTransmission != 1.0))
+            if (_LensTubesEnabled > 0.5 || any(_LensTransmission != 1.0))
             {
                 // What the eyes see where tubes overlap is the average of the tubes' own pictures. Taking
                 // the highest gain (the fused gain above) would amplify the open tube's light by the
@@ -1793,8 +1936,31 @@ Shader "Hidden/CustomNightVision"
                     externalOpticUV,
                     lensDomain.ownerIndex) / max(externalTransmission, 0.0001);
                 externalExtraEV = dot(
-                    clamp(tubeEV - _ManualExposureEVLimit, 0.0, _LensGainHeadroom),
+                    clamp(tubeEV - _LensEVLimit, 0.0, _LensGainHeadroom),
                     ExternalTubeWeights(externalOpticUV, lensDomain.ownerIndex));
+            }
+        }
+
+        // Image tubes (external API) that differ: what each contributes is mixed the way the eyes do, its colour by
+        // how bright it is.
+        float4 tubeWeights = float4(0.0, 0.0, 0.0, 0.0);
+        float3 phosphor = _PhosphorTint.rgb;
+        float tubeNoise = 1.0;
+        float tubeFixedPattern = _FixedPatternNoise;
+        float tubeScintillation = _Scintillation;
+        if (lensDomain.ownerIndex > -0.5 &&
+            (_LensTubesEnabled > 0.5 || _LensImageEnabled > 0.5 || _LensMarksEnabled > 0.5 || _LensEmptyEnabled > 0.5))
+        {
+            tubeWeights = ExternalTubeWeights(externalOpticUV, lensDomain.ownerIndex);
+            if (_LensTubesEnabled > 0.5)
+            {
+                float4 light = tubeWeights * _LensTransmission * externalTubeGain;
+                phosphor = (_LensPhosphor0.rgb * light.x + _LensPhosphor1.rgb * light.y +
+                    _LensPhosphor2.rgb * light.z + _LensPhosphor3.rgb * light.w) /
+                    max(dot(light, float4(1.0, 1.0, 1.0, 1.0)), 0.00001);
+                tubeNoise = dot(tubeWeights, _LensNoiseScale);
+                tubeFixedPattern = dot(tubeWeights, _LensFixedPattern);
+                tubeScintillation = dot(tubeWeights, _LensScintillation);
             }
         }
 
@@ -1826,11 +1992,20 @@ Shader "Hidden/CustomNightVision"
             float bloom = BloomSignalFromSample(
                 tex2D(_BloomTex, warpedUV),
                 lensDomain.ownerIndex);
-            bloom += BloomSignalFromSample(
+            float wideBloom = BloomSignalFromSample(
                 tex2D(_BloomWideTex, warpedUV),
                 lensDomain.ownerIndex) * 0.67;
+            // A tube with a bigger halo spreads it wider, not only brighter.
+            float halo = _LensImageEnabled > 0.5 && lensDomain.ownerIndex > -0.5
+                ? dot(tubeWeights, _LensHalo)
+                : 1.0;
+            bloom = bloom * (0.5 + 0.5 * halo) + wideBloom * halo * halo;
             signal += bloom * totalGain * _BloomIntensity;
         }
+
+        // The tubes' own light in the dark (external API), amplified like the scene.
+        if (_LensImageEnabled > 0.5)
+            signal += dot(tubeWeights, _LensGlow * externalTubeGain);
 
         // Preserve over-range tube energy until after phosphor coloration.
         // Clipping each RGB channel at the end lets intense highlights converge
@@ -1871,7 +2046,7 @@ Shader "Hidden/CustomNightVision"
             Hash12(floor(pixel / 5.0) + 91.7) - 0.5) * 0.45;
 
         float fixedPatternVisibility = lerp(0.7, 1.4, gainLevel);
-        tube *= 1.0 + fixedPattern * _FixedPatternNoise *
+        tube *= 1.0 + fixedPattern * tubeFixedPattern *
             fixedPatternVisibility * localNoiseVisibility;
         float sigma = _ReadNoise +
             _ShotNoise * sqrt(max(tube, 0.001));
@@ -1879,7 +2054,7 @@ Shader "Hidden/CustomNightVision"
         float noise = fineNoise * sigma;
         noise += coarseNoise * _CoarseNoise *
             gainNoiseBoost;
-        noise *= localNoiseVisibility;
+        noise *= localNoiseVisibility * tubeNoise;
 
         float scintillationVisibility = saturate(
             0.15 + gainLevel * 0.85);
@@ -1952,12 +2127,18 @@ Shader "Hidden/CustomNightVision"
             step(2.5, clusterSize) * SamePixel(pixelInTile, thirdCandidate));
         }
 
-        float scintillationAmplitude = _Scintillation *
+        float scintillationAmplitude = tubeScintillation *
             lerp(0.2, 1.4, scintillationVisibility) *
             (1.25 - saturate(tube)) *
             localNoiseVisibility;
         noise += clusterExists * clusterPixel * scintillationAmplitude;
         tube = max(tube + noise, 0.0);
+
+        if (_LensMarksEnabled > 0.5 && lensDomain.ownerIndex > -0.5)
+        {
+            float2 marks = FusedTubeMarks(externalOpticUV, tubeWeights);
+            tube = tube * marks.x + marks.y;
+        }
 
         float transmission = 1.0;
         if (_MultiLensVignetteEnabled > 0.5 &&
@@ -1987,7 +2168,7 @@ Shader "Hidden/CustomNightVision"
             externalOpticUV,
             lensDomain.ownerIndex);
         float3 nightVision = saturate(
-            tube * _PhosphorTint.rgb * externalDisplay.a +
+            tube * phosphor * externalDisplay.a +
             externalDisplay.rgb * saturate(transmission));
 
         if (_LensSeamMode > 0.5 && lensDomain.valid > 0.5)
@@ -2015,6 +2196,22 @@ Shader "Hidden/CustomNightVision"
             float seeThrough = saturate(ExternalLensComponent(_LensSeeThrough, lensDomain.ownerIndex));
             if (seeThrough > 0.0)
                 nightVision = original.rgb * _LensSeeThroughTint.rgb * seeThrough + nightVision * FusedBrightCutoff(i.uv, lensDomain.ownerIndex);
+        }
+
+        // No image tube there (external API): that eye looks through the hollow housing. A rear display is behind the tube
+        // and still shows. Between the circles there is only housing.
+        if (_LensEmptyEnabled > 0.5)
+        {
+            float empty = lensDomain.ownerIndex > -0.5
+                ? saturate(dot(tubeWeights, _LensEmpty))
+                : step(dot(step(0.5, _LensDefinitionEnabled), 1.0 - _LensEmpty), 0.01);
+            float3 hollow = float3(0.0, 0.0, 0.0);
+            [branch]
+            if (empty > 0.001 && lensDomain.ownerIndex > -0.5)
+                hollow = HollowView(i.uv, externalOpticUV, lensDomain.ownerIndex) *
+                    saturate(transmission) * externalDisplay.a +
+                    externalDisplay.rgb * saturate(transmission);
+            nightVision = lerp(nightVision, saturate(hollow), empty);
         }
 
         float3 result = lerp(original.rgb, nightVision, lensMask);
