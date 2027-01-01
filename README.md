@@ -41,6 +41,15 @@ changes nothing. See
   goggles with folded optics. Near things shift the way they do through the real goggle.
 - `SetLensSeeThrough(owner, lens, directTransmission, brightCutoff)` (version 2): a see-through eyepiece that adds the
   tube's image to the direct view, with an optional bright-light cutoff.
+- `SetLensTube(owner, lens, phosphor, exposureEV, adaptationSpeeds, noise)` (version 3): a different image tube in one
+  position, with its own colour, gain and noise.
+- `SetLensTubeImage(owner, lens, linePairsAcross, halo, glow)` (version 4): how sharp the image tube in one position is, how
+  big its halo is against the goggle's bloom, and how much it glows in total darkness (EBI).
+- `SetLensMarks(owner, texture)` (version 3): blemishes, one colour channel per tube, 0.5 clean.
+- `SetLensEmpty(owner, lens, empty)` (version 3): no tube there: a small blurred patch of the scene in a dark barrel (since
+  version 4; before, the direct view).
+- `SetEmptyLight(owner, linearLight, plainWindows)` (version 4): lamps inside housings without a tube, and plain windows
+  instead of lenses, for toy goggles.
 - `SetSeeThroughTint(owner, linearTint)` (version 2): colour of the see-through eyepieces' glass or filter.
 - `SetViewOffset(owner, screenHeights)` (version 2): moves the whole goggle view (tubes, housing, mask) across the
   screen. The scene stays where it is.

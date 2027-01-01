@@ -11,7 +11,9 @@ public sealed partial class RealisticNightVisionRenderer
 {
     // Raised when the API changes shape. Callers check it before using anything here.
     // 2: SetLensObjectiveOffset, SetLensSeeThrough.
-    public const int ExternalApiVersion = 2;
+    // 3: SetLensTube, SetLensMarks, SetLensEmpty.
+    // 4: SetLensTubeImage, SetEmptyLight. A position without a tube shows the hollow housing, not the direct view.
+    public const int ExternalApiVersion = 4;
 
     // Raised at the end of ConfigureRuntime, after values from other mods were cleared.
     public event Action<RealisticNightVisionRenderer> LayoutChanged;
@@ -36,7 +38,35 @@ public sealed partial class RealisticNightVisionRenderer
         public Vector4 BrightCutoff = Vector4.zero;
         public Color SeeThroughTint = Color.white;
         public Vector2 ViewOffset;
+
+        public readonly ExternalTube[] Tubes = new ExternalTube[MaximumLensDefinitions];
+        public readonly ExternalTubeImage[] TubeImages = new ExternalTubeImage[MaximumLensDefinitions];
+        public Texture MarksTexture;
+        public Vector4 Empty = Vector4.zero;
+        public Vector4 EmptyLight = Vector4.zero;
     }
+
+    // An image tube that isn't the one the goggle's settings describe.
+    private struct ExternalTube
+    {
+        public bool Set;
+        public Color Phosphor;
+        public Vector2 ExposureEV;       // x lowest, y highest
+        public Vector2 AdaptationSpeeds; // x bright, y dark
+        public Vector3 Noise;            // x intensity, y fixed pattern, z scintillation
+    }
+
+    // How one image tube draws what it sees, next to an ideal one.
+    private struct ExternalTubeImage
+    {
+        public bool Set;
+        public float LinePairs;
+        public float Halo;
+        public float Glow;
+    }
+
+    // A blur of this share of a line pair leaves 3 % of its contrast, which is where resolution is read off a test chart.
+    private const float BlurPerLinePair = 0.42f;
 
     private static readonly int LensTransmissionId = Shader.PropertyToID("_LensTransmission");
     private static readonly int LensApertureId = Shader.PropertyToID("_LensAperture");
@@ -55,6 +85,30 @@ public sealed partial class RealisticNightVisionRenderer
     private static readonly int LensBrightCutoffId = Shader.PropertyToID("_LensBrightCutoff");
     private static readonly int LensSeeThroughTintId = Shader.PropertyToID("_LensSeeThroughTint");
     private static readonly int LensSeeThroughEnabledId = Shader.PropertyToID("_LensSeeThroughEnabled");
+    private static readonly int LensTubesEnabledId = Shader.PropertyToID("_LensTubesEnabled");
+    private static readonly int LensEVLimitId = Shader.PropertyToID("_LensEVLimit");
+    private static readonly int LensNoiseScaleId = Shader.PropertyToID("_LensNoiseScale");
+    private static readonly int LensFixedPatternId = Shader.PropertyToID("_LensFixedPattern");
+    private static readonly int LensScintillationId = Shader.PropertyToID("_LensScintillation");
+    private static readonly int LensImageEnabledId = Shader.PropertyToID("_LensImageEnabled");
+    private static readonly int LensBlurPixelsId = Shader.PropertyToID("_LensBlurPixels");
+    private static readonly int LensHaloId = Shader.PropertyToID("_LensHalo");
+    private static readonly int LensGlowId = Shader.PropertyToID("_LensGlow");
+    private static readonly int LensMarksTexId = Shader.PropertyToID("_LensMarksTex");
+    private static readonly int LensMarksEnabledId = Shader.PropertyToID("_LensMarksEnabled");
+    private static readonly int LensEmptyId = Shader.PropertyToID("_LensEmpty");
+    private static readonly int LensEmptyLightId = Shader.PropertyToID("_LensEmptyLight");
+    private static readonly int LensEmptyEnabledId = Shader.PropertyToID("_LensEmptyEnabled");
+    private static readonly int ExposureEVMinMaxId = Shader.PropertyToID("_ExposureEVMinMax");
+    private static readonly int AdaptationSpeedsId = Shader.PropertyToID("_AdaptationSpeeds");
+
+    private static readonly int[] LensPhosphorIds =
+    {
+        Shader.PropertyToID("_LensPhosphor0"),
+        Shader.PropertyToID("_LensPhosphor1"),
+        Shader.PropertyToID("_LensPhosphor2"),
+        Shader.PropertyToID("_LensPhosphor3")
+    };
 
     private static readonly int[] LensObjectiveIds =
     {
@@ -86,6 +140,10 @@ public sealed partial class RealisticNightVisionRenderer
     // This frame's combined transmission per tube, and the last one the exposure was worked out with.
     private Vector4 externalTransmission = Vector4.one;
     private Vector4 exposedTransmission = Vector4.one;
+
+    // This frame's image tubes, where another mod fitted different ones.
+    private readonly ExternalTube[] externalTubes = new ExternalTube[MaximumLensDefinitions];
+    private bool externalTubesActive;
 
     // True while some tube has an objective offset: the parallax needs the depth texture.
     private bool externalObjectivesActive;
@@ -271,6 +329,72 @@ public sealed partial class RealisticNightVisionRenderer
             input.ViewOffset = screenHeights;
     }
 
+    // The image tube in one position, in place of the goggle's own: phosphor colour (as in the settings), lowest and
+    // highest exposure EV, gain speed in bright and dark scenes, and noise (x intensity, y fixed pattern, z scintillation).
+    // Same units as the goggle's settings. Overlapping tubes are seen averaged, each on its own gain. The optics and the
+    // spectral response stay the goggle's. Several owners: the first set wins.
+    public void SetLensTube(object owner, int lensIndex, Color phosphor, Vector2 exposureEV,
+        Vector2 adaptationSpeeds, Vector3 noise)
+    {
+        ExternalLensInput input = ExternalInputFor(owner);
+        if (input == null || !ValidLensIndex(lensIndex))
+            return;
+
+        input.Tubes[lensIndex] = new ExternalTube
+        {
+            Set = true,
+            Phosphor = phosphor,
+            ExposureEV = new Vector2(Mathf.Min(exposureEV.x, exposureEV.y), Mathf.Max(exposureEV.x, exposureEV.y)),
+            AdaptationSpeeds = Vector2.Max(adaptationSpeeds, Vector2.zero),
+            Noise = Vector3.Max(noise, Vector3.zero)
+        };
+    }
+
+    // How sharp one position's image tube is, and what it adds of its own. linePairsAcross: line pairs it can tell apart
+    // across its whole screen (lp/mm times its diameter in mm), 0 = no limit. halo: the glow around bright points against
+    // the goggle's bloom setting, 1 = the same. glow: light the tube shows in total darkness, as scene luminance before its
+    // gain, 0 = none. Works with or without SetLensTube. Overlapping tubes are averaged. Several owners: the first set wins.
+    public void SetLensTubeImage(object owner, int lensIndex, float linePairsAcross, float halo, float glow)
+    {
+        ExternalLensInput input = ExternalInputFor(owner);
+        if (input == null || !ValidLensIndex(lensIndex))
+            return;
+
+        input.TubeImages[lensIndex] = new ExternalTubeImage
+        {
+            Set = true,
+            LinePairs = Mathf.Max(linePairsAcross, 0f),
+            Halo = Mathf.Max(halo, 0f),
+            Glow = Mathf.Max(glow, 0f)
+        };
+    }
+
+    // Blemishes on the image tubes. Red, green, blue and alpha are tubes 0 to 3, the texture spans the tube's circle (v up).
+    // 0.5 is clean, darker is a dark spot (0 = black), brighter a glowing one. Linear texture. Null = none. First owner wins.
+    public void SetLensMarks(object owner, Texture marks)
+    {
+        ExternalLensInput input = ExternalInputFor(owner);
+        if (input != null)
+            input.MarksTexture = marks;
+    }
+
+    // A position with no image tube in it: a small blurred patch of the scene through what lenses are left, in a dark barrel.
+    public void SetLensEmpty(object owner, int lensIndex, bool empty)
+    {
+        ExternalLensInput input = ExternalInputFor(owner);
+        if (input != null && ValidLensIndex(lensIndex))
+            input.Empty[lensIndex] = empty ? 1f : 0f;
+    }
+
+    // What is in the housings without a tube: lamps (linear colour, 1 is as bright as the screen gets), and plain windows
+    // (1) instead of the goggle's lenses (0). For toy goggles. Several owners: lights add up, the plainest window wins.
+    public void SetEmptyLight(object owner, Color linearLight, float plainWindows)
+    {
+        ExternalLensInput input = ExternalInputFor(owner);
+        if (input != null)
+            input.EmptyLight = new Vector4(linearLight.r, linearLight.g, linearLight.b, Mathf.Clamp01(plainWindows));
+    }
+
     private Vector2 ExternalViewOffsetUV(float screenAspect)
     {
         Vector2 offset = Vector2.zero;
@@ -339,6 +463,115 @@ public sealed partial class RealisticNightVisionRenderer
             Mathf.Max(externalTransmission[lensIndex], LowestTransmission), 2f);
     }
 
+    // The exposure limits and speeds of the tube about to be adapted.
+    private void SetTubeExposureProperties(int lensIndex)
+    {
+        ExternalTube tube = externalTubes[lensIndex];
+        material.SetVector(ExposureEVMinMaxId, tube.Set
+            ? new Vector4(tube.ExposureEV.x, tube.ExposureEV.y, 0f, 0f)
+            : new Vector4(minimumExposureEV, maximumExposureEV, 0f, 0f));
+        material.SetVector(AdaptationSpeedsId, tube.Set
+            ? new Vector4(tube.AdaptationSpeeds.x, tube.AdaptationSpeeds.y, 0f, 0f)
+            : new Vector4(brightSceneSpeed, darkSceneSpeed, 0f, 0f));
+    }
+
+    private void SetExternalTubeProperties()
+    {
+        Texture marks = null;
+        Vector4 empty = Vector4.zero;
+        Vector4 emptyLight = Vector4.zero;
+        externalTubesActive = false;
+        Array.Clear(externalTubes, 0, externalTubes.Length);
+
+        foreach (ExternalLensInput input in externalInputs.Values)
+        {
+            if (marks == null)
+                marks = input.MarksTexture;
+
+            float windows = Mathf.Max(emptyLight.w, input.EmptyLight.w);
+            emptyLight += input.EmptyLight;
+            emptyLight.w = windows;
+
+            for (int index = 0; index < MaximumLensDefinitions; index++)
+            {
+                empty[index] = Mathf.Max(empty[index], input.Empty[index]);
+
+                if (externalTubes[index].Set || !input.Tubes[index].Set)
+                    continue;
+
+                externalTubes[index] = input.Tubes[index];
+                externalTubesActive = true;
+            }
+        }
+
+        SetExternalTubeImages();
+
+        // The gain keys turn every tube down by the same amount.
+        float highest = Mathf.Max(minimumExposureEV, maximumExposureEV);
+        float turnedDown = manualGainControl ? highest - manualExposureEV : 0f;
+        Vector4 limit = Vector4.zero;
+        Vector4 noise = Vector4.one;
+        Vector4 fixedPattern = Vector4.zero;
+        Vector4 glints = Vector4.zero;
+        float ownNoise = runtimeSettings != null ? runtimeSettings.NoiseIntensity : 1f;
+
+        for (int index = 0; index < MaximumLensDefinitions; index++)
+        {
+            ExternalTube tube = externalTubes[index];
+            limit[index] = (tube.Set ? tube.ExposureEV.y : highest) - turnedDown;
+            noise[index] = tube.Set ? tube.Noise.x / Mathf.Max(ownNoise, 0.001f) : 1f;
+            fixedPattern[index] = tube.Set ? tube.Noise.y : fixedPatternNoise;
+            glints[index] = tube.Set ? tube.Noise.z : scintillation;
+            material.SetColor(LensPhosphorIds[index], tube.Set ? tube.Phosphor : phosphorTint);
+        }
+
+        material.SetFloat(LensTubesEnabledId, externalTubesActive ? 1f : 0f);
+        material.SetVector(LensEVLimitId, limit);
+        material.SetVector(LensNoiseScaleId, noise);
+        material.SetVector(LensFixedPatternId, fixedPattern);
+        material.SetVector(LensScintillationId, glints);
+        material.SetTexture(LensMarksTexId, marks != null ? marks : Texture2D.grayTexture);
+        material.SetFloat(LensMarksEnabledId, marks != null ? 1f : 0f);
+        material.SetVector(LensEmptyId, empty);
+        material.SetVector(LensEmptyLightId, emptyLight);
+        material.SetFloat(LensEmptyEnabledId, empty != Vector4.zero ? 1f : 0f);
+    }
+
+    private void SetExternalTubeImages()
+    {
+        Vector4 blur = Vector4.zero;
+        Vector4 halo = Vector4.one;
+        Vector4 glow = Vector4.zero;
+        bool any = false;
+        float screenHeight = targetCamera != null ? targetCamera.pixelHeight : Screen.height;
+
+        for (int index = 0; index < MaximumLensDefinitions; index++)
+        {
+            foreach (ExternalLensInput input in externalInputs.Values)
+            {
+                ExternalTubeImage image = input.TubeImages[index];
+                if (!image.Set)
+                    continue;
+
+                any = true;
+                halo[index] = image.Halo;
+                glow[index] = image.Glow;
+                if (image.LinePairs > 0f)
+                {
+                    float diameter = 2f * lensDefinitions[index].radiusInTextureHeights * opticTextureScale * screenHeight;
+                    blur[index] = Mathf.Min(BlurPerLinePair * diameter / image.LinePairs, 12f);
+                }
+
+                break;
+            }
+        }
+
+        material.SetFloat(LensImageEnabledId, any ? 1f : 0f);
+        material.SetVector(LensBlurPixelsId, blur);
+        material.SetVector(LensHaloId, halo);
+        material.SetVector(LensGlowId, glow);
+    }
+
     // Called from SetFrameProperties every frame, so the material always holds neutral values
     // when no one has set anything.
     private void SetExternalLensProperties()
@@ -397,6 +630,8 @@ public sealed partial class RealisticNightVisionRenderer
             injectionTexture = input.InjectionTexture;
             Array.Copy(input.Injection, externalInjectionUpload, MaximumLensDefinitions);
         }
+
+        SetExternalTubeProperties();
 
         externalTransmission = transmission;
         Vector4 headroom = Vector4.zero;

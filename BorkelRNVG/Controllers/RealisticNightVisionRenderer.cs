@@ -1019,6 +1019,8 @@ public sealed partial class RealisticNightVisionRenderer : MonoBehaviour
                 material.SetFloat("_ExposureHistoryValid", exposureHistoryValid ? 1f : 0f);
                 material.SetFloat("_DeltaTime", deltaTime);
                 material.SetFloat(ExposureTransmissionShiftId, ExposureTransmissionShift(lensIndex));
+                if (externalTubesActive)
+                    SetTubeExposureProperties(lensIndex);
                 Graphics.Blit(luminance, exposureWrite[lensIndex], material, PassExposureAdapt);
                 Swap(ref exposureRead[lensIndex], ref exposureWrite[lensIndex]);
             }
@@ -1027,6 +1029,14 @@ public sealed partial class RealisticNightVisionRenderer : MonoBehaviour
                 ReleaseTemporary(luminance);
             }
         }
+        if (externalTubesActive)
+        {
+            // Back to the goggle's own for the picture.
+            material.SetVector("_ExposureEVMinMax",
+                new Vector4(minimumExposureEV, maximumExposureEV, 0f, 0f));
+            material.SetVector("_AdaptationSpeeds", new Vector4(brightSceneSpeed, darkSceneSpeed, 0f, 0f));
+        }
+
         exposureHistoryValid = true;
         exposedTransmission = externalTransmission;
     }
